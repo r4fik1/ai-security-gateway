@@ -1,0 +1,23 @@
+[project]
+name = "ai-security-gateway"
+version = "0.3.0"
+description = "OpenAI-compatible AI Security Gateway (Threat, DLP, metrics) — TFM prototype"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "LicenseRef-Proprietary" }
+authors = [{ name = "Marcos Martín Gutiérrez" }]
+
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "spacy_integration: loads the real en_core_web_sm (skip in lightweight CI)",
+]
+addopts = ["-m", "not spacy_integration"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

@@ -1,0 +1,95 @@
+AI Security Gateway — Proprietary Source-Available License
+Copyright (c) 2025-2026 Marcos Martín Gutiérrez. All rights reserved.
+
+Author / rights holder: Marcos Martín Gutiérrez
+Contact: https://www.linkedin.com/in/marcos-martin-gutierrez/
+
+
+1. DEFINITIONS
+
+"Software" means the source code, documentation, configuration, assets and
+any other material contained in this repository.
+
+"Author" means Marcos Martín Gutiérrez, the sole copyright holder.
+
+"You" means any individual or entity that accesses, views, clones, downloads
+or otherwise obtains a copy of the Software.
+
+
+2. GRANT (WHAT YOU MAY DO)
+
+Subject to full and continued compliance with this License, the Author grants
+You a limited, personal, non-exclusive, non-transferable, revocable license,
+free of charge, to:
+
+  (a) view and read the Software;
+  (b) clone or download the Software; and
+  (c) build, install and run the Software locally for the sole purposes of
+      personal study, technical evaluation and non-commercial testing.
+
+
+3. RESTRICTIONS (WHAT YOU MAY NOT DO)
+
+Except as expressly permitted in Section 2, and except to the extent such
+restriction is prohibited by applicable law, You may NOT, without the prior
+written permission of the Author:
+
+  (a) use the Software, in whole or in part, in production or for any
+      commercial, revenue-generating or business purpose;
+  (b) copy, reproduce or redistribute the Software or any portion of it;
+  (c) modify, adapt, translate or create derivative works based on the
+      Software;
+  (d) publish, sublicense, sell, rent, lease, lend or otherwise transfer the
+      Software or access to it;
+  (e) incorporate the Software, or any of its code, models, prompts, patterns
+      or design, into another product, service or codebase;
+  (f) remove, obscure or alter any copyright, authorship, license or
+      attribution notice contained in the Software; or
+  (g) represent, directly or indirectly, that You are the author or owner of
+      the Software.
+
+
+4. RESERVATION OF RIGHTS
+
+All rights not expressly granted to You in this License are reserved by the
+Author. No rights are granted by implication, estoppel or otherwise. This is a
+license, not a sale; the Author retains all title, ownership and intellectual
+property rights in and to the Software.
+
+
+5. PERMISSIONS AND COMMERCIAL USE
+
+Any use outside the scope of Section 2 — including commercial use,
+redistribution, integration or the creation of derivative works — requires a
+separate written agreement with the Author. Requests may be directed to the
+contact address listed at the top of this License.
+
+
+6. TERMINATION
+
+This License and the rights granted herein terminate automatically and
+immediately, without notice, if You breach any of its terms. Upon termination
+You must cease all use of the Software and destroy all copies in Your
+possession or control.
+
+
+7. DISCLAIMER OF WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+
+8. LIMITATION OF LIABILITY
+
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+9. NO ENDORSEMENT OF DEPENDENCIES
+
+The Software integrates third-party open-source components, each governed by
+its own license. This License applies only to the original work authored by
+the Author and does not alter the terms of any third-party component.

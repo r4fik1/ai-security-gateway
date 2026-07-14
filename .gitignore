@@ -1,0 +1,49 @@
+# --- Secrets & local environment ---
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Virtual environments ---
+.venv/
+.venv-*/
+venv/
+env/
+ENV/
+
+# --- Local data & runtime artifacts (regenerable) ---
+# Keep the data/ folder tracked via data/.gitkeep, ignore its contents.
+data/*
+!data/.gitkeep
+*.log
+
+# --- Evaluation / generated output ---
+eval_output/
+models/
+
+# --- ML / HuggingFace caches ---
+.cache/
+*.pt
+*.bin
+*.safetensors
+
+# --- Editor / OS ---
+.DS_Store
+Thumbs.db
+.idea/
+*.code-workspace
+.vscode/

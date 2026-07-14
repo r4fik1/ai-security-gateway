@@ -1,0 +1,14 @@
+[flake8]
+max-line-length = 100
+# E203/W503 conflict with black; E501 is delegated to black (line-length = 100),
+# which intentionally leaves long unsplittable strings/regex on a single line.
+extend-ignore = E203, W503, E501
+exclude =
+    .git,
+    __pycache__,
+    .venv,
+    .venv-test,
+    build,
+    dist,
+    eval_output,
+    models

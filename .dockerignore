@@ -1,0 +1,33 @@
+# Keep build context small and free of secrets / local artifacts.
+.git
+.gitignore
+.github
+.venv
+.venv-*
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Local data & logs (regenerated at runtime; volume-mounted)
+data/*
+!data/.gitkeep
+*.log
+
+# Generated output & models
+eval_output/
+models/
+
+# Docs / editor
+*.md
+!README.md
+*.code-workspace
+.vscode/
+.idea/
+.DS_Store

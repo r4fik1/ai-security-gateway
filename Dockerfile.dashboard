@@ -1,0 +1,23 @@
+FROM python:3.11-slim
+
+LABEL org.opencontainers.image.title="AI Security Gateway Dashboard" \
+      org.opencontainers.image.authors="Marcos Martín Gutiérrez" \
+      org.opencontainers.image.licenses="LicenseRef-Proprietary"
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+COPY dashboard ./dashboard
+COPY scripts ./scripts
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "dashboard/streamlit_app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--server.headless", "true"]

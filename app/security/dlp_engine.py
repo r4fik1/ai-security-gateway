@@ -1,0 +1,520 @@
+"""
+Privacy Engine (DLP inbound) — PII detection and masking.
+
+Uses Spacy NER (``en_core_web_sm`` + ``es_core_news_sm``) for person entities
+and regular expressions for email, IBAN, phone, card and DNI. The NER models
+run in parallel and their entities are merged (deduplicated by overlap),
+covering names in both English and Spanish. The model list is configurable via
+``DLP_SPACY_MODELS``. The ``<TYPE_n>`` placeholders are reversible through a
+per-request ``token_map``.
+
+Why: keeping the ``messages + token_map`` signature allows plugging in
+reversible NER without rewriting the LiteLLM router.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+# --- PII regex (complement NER) ---
+_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+)
+# IBAN: country code (2 letters) + 2 check digits + numeric body in groups.
+# Restricted to digits so it does not "swallow" following words (e.g. ES...).
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?\d){10,30}\b")
+_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?:[-.\s]?\d{2,4})?(?!\w)",
+)
+# Credit card: 13-19 digits with optional separators (Luhn validation).
+_CREDIT_CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+# Spanish DNI: 8 digits + check letter.
+_DNI_RE = re.compile(r"\b\d{8}[A-HJ-NP-TV-Za-hj-np-tv-z]\b")
+_DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
+
+# Spacy NER models to use (CSV via environment). Default English + Spanish to
+# cover names in both languages; unavailable models are skipped.
+DLP_SPACY_MODELS = [
+    m.strip()
+    for m in os.getenv("DLP_SPACY_MODELS", "en_core_web_sm,es_core_news_sm").split(",")
+    if m.strip()
+]
+
+_NLP_MODELS: Optional[List[Any]] = None
+
+
+def _luhn_valid(digits: str) -> bool:
+    """Validate a number with the Luhn algorithm (credit cards)."""
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _dni_valid(value: str) -> bool:
+    """Validate the check digit of a Spanish DNI."""
+    number = int(value[:8])
+    return value[8].upper() == _DNI_LETTERS[number % 23]
+
+
+class _Span(NamedTuple):
+    start: int
+    end: int
+    label: str
+    text: str
+
+
+@dataclass
+class DLPInboundResult:
+    """DLP output before forwarding to the provider."""
+
+    messages: List[Dict[str, Any]]
+    """Messages ready for ``litellm`` (possibly obfuscated)."""
+
+    token_map: Dict[str, str] = field(default_factory=dict)
+    """
+    Mapping ``<TYPE_n>`` → original value.
+
+    Kept **per request** (not global) to avoid leaks across sessions.
+    """
+
+
+def _last_user_message_index(messages: List[Dict[str, Any]]) -> int:
+    """Index of the last ``user`` message, or ``-1`` if none."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            return i
+    return -1
+
+
+def _load_spacy_models() -> List[Any]:
+    """
+    Lazy loading of the configured Spacy models (English + Spanish).
+
+    Models that are not installed are skipped with a warning. If none load,
+    ``RuntimeError`` is raised.
+    """
+    global _NLP_MODELS
+    if _NLP_MODELS is not None:
+        return _NLP_MODELS
+    try:
+        import spacy
+    except ImportError as exc:
+        raise RuntimeError("spacy is not installed; run: pip install -r requirements.txt") from exc
+
+    models: List[Any] = []
+    for name in DLP_SPACY_MODELS:
+        try:
+            models.append(spacy.load(name))
+        except OSError:
+            logger.warning(
+                "Spacy model '%s' not found; skipping. Install it with: "
+                "python -m spacy download %s",
+                name,
+                name,
+            )
+    if not models:
+        raise RuntimeError(
+            "Could not load any Spacy model from "
+            f"{DLP_SPACY_MODELS}. Run, e.g.:\n"
+            "  python -m spacy download en_core_web_sm"
+        )
+    _NLP_MODELS = models
+    return _NLP_MODELS
+
+
+def warmup_dlp_models() -> None:
+    """Preload Spacy models (avoids cold start on the first DLP request)."""
+    _load_spacy_models()
+
+
+def _find_regex_spans(text: str) -> List[_Span]:
+    spans: List[_Span] = []
+    # Credit card and DNI first (with validation) to prioritize over phone.
+    for match in _CREDIT_CARD_RE.finditer(text):
+        digits = re.sub(r"[ -]", "", match.group(0))
+        if 13 <= len(digits) <= 19 and _luhn_valid(digits):
+            spans.append(_Span(match.start(), match.end(), "CREDIT_CARD", match.group(0)))
+    for match in _DNI_RE.finditer(text):
+        if _dni_valid(match.group(0)):
+            spans.append(_Span(match.start(), match.end(), "DNI", match.group(0)))
+    for pattern, label in (
+        (_EMAIL_RE, "EMAIL"),
+        (_IBAN_RE, "IBAN"),
+        (_PHONE_RE, "PHONE"),
+    ):
+        for match in pattern.finditer(text):
+            spans.append(
+                _Span(match.start(), match.end(), label, match.group(0)),
+            )
+    return spans
+
+
+# Connectors/articles that the NER (English model) sometimes includes at the
+# start of a PERSON entity in Spanish texts; they are trimmed to clean the span.
+_LEADING_STOPWORDS = {"de", "del", "al", "la", "el", "los", "las", "the", "to", "a", "y"}
+# Tokens the English NER confuses with PERSON in financial-domain texts.
+_PERSON_DENYLIST = {"IBAN", "DNI", "NIF", "BIC", "SWIFT", "API", "PIN"}
+
+# Normalize the model-specific Spacy labels to a shared canonical set
+# (es: PER/LOC/ORG/MISC; en: PERSON/GPE/LOC/ORG/DATE/...).
+_NER_LABEL_CANON = {
+    "PERSON": "PERSON",
+    "PER": "PERSON",
+    "ORG": "ORG",
+    "LOC": "LOC",
+    "GPE": "LOC",
+    "FAC": "LOC",
+    "DATE": "DATE",
+    "MISC": "MISC",
+}
+
+# Canonical labels that DLP masks (CSV via environment). Default only PERSON to
+# preserve the previous behavior; extensible to ORG, LOC, DATE...
+DLP_NER_LABELS = {
+    lbl.strip().upper() for lbl in os.getenv("DLP_NER_LABELS", "PERSON").split(",") if lbl.strip()
+}
+
+# Bilingual NER fails on mixed sentences ("Contact María López at …"); regex complement.
+_CONTACT_PERSON_RE = re.compile(
+    r"(?:(?:Contact|Contacta)(?:\s+a)?|Reach)\s+"
+    r"([A-ZÁÉÍÓÚÑÜ][a-záéíóúñü]+(?:\s+[A-ZÁÉÍÓÚÑÜ][a-záéíóúñü]+)+)"
+    r"(?=\s+(?:at|en|@|for|para|email|tel[eé]fono)|\s*[:,|])",
+    re.IGNORECASE,
+)
+
+
+def _find_contact_person_spans(text: str, labels: Optional[set] = None) -> List[_Span]:
+    """Detect names after contact verbs when Spacy does not tag PERSON."""
+    active_labels = DLP_NER_LABELS if labels is None else labels
+    if "PERSON" not in active_labels:
+        return []
+    spans: List[_Span] = []
+    for match in _CONTACT_PERSON_RE.finditer(text):
+        name = match.group(1).strip()
+        if not name or name.upper() in _PERSON_DENYLIST:
+            continue
+        start = match.start(1)
+        spans.append(_Span(start, start + len(name), "PERSON", name))
+    return spans
+
+
+def _spacy_ents_to_spans(nlp: Any, text: str, active_labels: set) -> List[_Span]:
+    spans: List[_Span] = []
+    doc = nlp(text)
+    for ent in doc.ents:
+        canon = _NER_LABEL_CANON.get(ent.label_)
+        if canon is None or canon not in active_labels:
+            continue
+        start = ent.start_char
+        ent_text = ent.text
+        if canon == "PERSON":
+            while True:
+                first, sep, rest = ent_text.partition(" ")
+                if sep and first.lower() in _LEADING_STOPWORDS:
+                    start += len(first) + 1
+                    ent_text = rest
+                else:
+                    break
+            if not ent_text or ent_text.islower() or ent_text.upper() in _PERSON_DENYLIST:
+                continue
+        if ent_text:
+            spans.append(_Span(start, start + len(ent_text), canon, ent_text))
+    return spans
+
+
+def _find_ner_spans(text: str, labels: Optional[set] = None) -> List[_Span]:
+    active_labels = DLP_NER_LABELS if labels is None else labels
+    models = _load_spacy_models()
+    if len(models) == 1:
+        return _spacy_ents_to_spans(models[0], text, active_labels)
+
+    spans: List[_Span] = []
+    workers = min(len(models), 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_spacy_ents_to_spans, nlp, text, active_labels) for nlp in models]
+        for future in futures:
+            spans.extend(future.result())
+    return spans
+
+
+def _select_non_overlapping(spans: List[_Span]) -> List[_Span]:
+    """Select non-overlapping spans; prioritize the longest ones."""
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda s: (-(s.end - s.start), s.start))
+    selected: List[_Span] = []
+    for span in ordered:
+        if any(not (span.end <= other.start or span.start >= other.end) for other in selected):
+            continue
+        selected.append(span)
+    return sorted(selected, key=lambda s: s.start)
+
+
+def _mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[str, str]]:
+    """
+    Detect PII and return masked text + reversible map.
+
+    Args:
+        text: Input text.
+        ner_labels: Override for NER labels (header); ``None`` uses the config.
+
+    Returns:
+        Pair ``(obfuscated_text, token_map)``.
+    """
+    spans = (
+        _find_regex_spans(text)
+        + _find_contact_person_spans(text, ner_labels)
+        + _find_ner_spans(text, ner_labels)
+    )
+    selected = _select_non_overlapping(spans)
+    if not selected:
+        return text, {}
+
+    token_map: Dict[str, str] = {}
+    counters: Dict[str, int] = {}
+    replacements: List[Tuple[int, int, str]] = []
+
+    for span in selected:
+        counters[span.label] = counters.get(span.label, 0) + 1
+        token = f"<{span.label}_{counters[span.label]}>"
+        token_map[token] = span.text
+        replacements.append((span.start, span.end, token))
+
+    result = text
+    for start, end, token in reversed(replacements):
+        result = result[:start] + token + result[end:]
+    return result, token_map
+
+
+async def apply_dlp_inbound(
+    messages: List[Dict[str, Any]],
+    *,
+    enabled: bool,
+    ner_labels: Optional[set] = None,
+) -> DLPInboundResult:
+    """
+    Apply DLP policies over the message list (inbound).
+
+    Only obfuscates the content of the **last** message with role ``user``.
+
+    Args:
+        messages: Messages already passed through Threat (sanitized text in the
+            last ``user`` turn).
+        enabled: If ``False``, the content is not altered.
+        ner_labels: Override for NER labels (header); ``None`` uses the config.
+
+    Returns:
+        Possibly obfuscated messages and the ``token_map`` for deanonymize.
+    """
+    if not enabled:
+        return DLPInboundResult(messages=list(messages))
+
+    msgs = [dict(m) for m in messages]
+    idx = _last_user_message_index(msgs)
+    if idx < 0:
+        return DLPInboundResult(messages=msgs, token_map={})
+
+    raw = msgs[idx].get("content")
+    if not isinstance(raw, str) or not raw.strip():
+        return DLPInboundResult(messages=msgs, token_map={})
+
+    masked, token_map = await asyncio.to_thread(_mask_pii, raw, ner_labels)
+    msgs[idx] = {**msgs[idx], "content": masked}
+    return DLPInboundResult(messages=msgs, token_map=token_map)
+
+
+def deanonymize_assistant_content(content: str, token_map: Dict[str, str]) -> str:
+    """
+    Outbound phase: restore PII in the model response.
+
+    Replaces longer placeholders first to avoid partial collisions.
+    Also accepts variants without ``< >`` that some LLMs return (``PHONE_1``).
+
+    Args:
+        content: Assistant text as returned by the LLM.
+        token_map: Same map generated inbound (per-request).
+
+    Returns:
+        Text ready for the corporate client.
+    """
+    if not token_map:
+        return content
+    result = content
+    for placeholder in sorted(token_map.keys(), key=len, reverse=True):
+        original = token_map[placeholder]
+        result = result.replace(placeholder, original)
+        if placeholder.startswith("<") and placeholder.endswith(">"):
+            naked = placeholder[1:-1]
+            if naked:
+                naked_re = re.compile(rf"(?<![<\w]){re.escape(naked)}(?![>\w])")
+                result = naked_re.sub(original, result)
+    return result
+
+
+def deanonymize_token_status(
+    content: str, token_map: Dict[str, str]
+) -> tuple[list[str], list[str]]:
+    """Tokens present in the LLM response vs missed (cannot be restored)."""
+    if not token_map:
+        return [], []
+    applied: list[str] = []
+    missed: list[str] = []
+    for placeholder in token_map:
+        naked = (
+            placeholder[1:-1] if placeholder.startswith("<") and placeholder.endswith(">") else ""
+        )
+        found = placeholder in content or (naked and naked in content)
+        if found:
+            applied.append(placeholder)
+        else:
+            missed.append(placeholder)
+    return applied, missed
+
+
+@dataclass(frozen=True)
+class DeanonymizeResult:
+    """Deanonymize result with token substitution and semantic fallback."""
+
+    content: str
+    tokens_restored: List[str] = field(default_factory=list)
+    tokens_missed: List[str] = field(default_factory=list)
+    slots_restored: List[str] = field(default_factory=list)
+
+
+class _SlotPattern(NamedTuple):
+    label_type: str
+    pattern: re.Pattern[str]
+
+
+# Stops the capture before the next labeled field or end of line/text.
+_VALUE_STOP = (
+    r"(?=\s+\*{0,2}\s*(?:"
+    r"n[uú]mero de tel[eé]fono|tel[eé]fono|"
+    r"documento nacional de identidad|dni\/nif|\bdni\b|"
+    r"correo electr[oó]nico|e-?mail|"
+    r"\biban\b|\bcuenta\b|"
+    r"comunicaci[oó]n con|contacto con|\bnombre\b"
+    r")\b|\s*$|\n)"
+)
+
+
+def _slot_pattern(label_alternatives: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?is)(\*{{0,2}}\s*(?:{label_alternatives})\s*\*{{0,2}}\s*:?\s*)"
+        rf"((?:(?!{_VALUE_STOP}).)+)"
+    )
+
+
+# Fallback for when the LLM does not repeat <EMAIL_1> but does return labeled fields.
+_SLOT_PATTERNS: List[_SlotPattern] = [
+    _SlotPattern("EMAIL", _slot_pattern(r"correo electr[oó]nico|e-?mail")),
+    _SlotPattern("PHONE", _slot_pattern(r"n[uú]mero de tel[eé]fono|tel[eé]fono")),
+    _SlotPattern(
+        "DNI",
+        _slot_pattern(r"documento nacional de identidad\s*\(dni\)|dni\/nif|\bdni\b"),
+    ),
+    _SlotPattern("PERSON", _slot_pattern(r"contacto con|comunicaci[oó]n con|\bnombre\b")),
+    _SlotPattern("IBAN", _slot_pattern(r"\biban\b|\bcuenta\b")),
+]
+
+
+def _token_label_type(token: str) -> str:
+    inner = token.strip("<>")
+    if "_" in inner:
+        return inner.rsplit("_", 1)[0]
+    return inner
+
+
+def _values_for_missed_tokens(token_map: Dict[str, str], missed: List[str]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for token in missed:
+        value = token_map.get(token)
+        if not value:
+            continue
+        out.setdefault(_token_label_type(token), []).append(value)
+    return out
+
+
+def _semantic_slot_deanonymize(
+    content: str, token_map: Dict[str, str], missed: List[str]
+) -> tuple[str, List[str]]:
+    """Restore PII in labeled fields (email, phone, DNI…) when tokens are missing."""
+    pending = _values_for_missed_tokens(token_map, missed)
+    if not pending:
+        return content, []
+
+    restored: List[str] = []
+    new_lines: List[str] = []
+    for line in content.splitlines():
+        updated = line
+        for slot in _SLOT_PATTERNS:
+            values = pending.get(slot.label_type)
+            if not values:
+                continue
+            while values:
+                match = slot.pattern.search(updated)
+                if not match:
+                    break
+                original = values.pop(0)
+                updated = updated[: match.start(2)] + original + updated[match.end(2) :]
+                restored.append(slot.label_type)
+        new_lines.append(updated)
+    return "\n".join(new_lines), restored
+
+
+def deanonymize_assistant_with_fallback(
+    content: str, token_map: Dict[str, str]
+) -> DeanonymizeResult:
+    """
+    Two-phase deanonymize: exact placeholders and a fallback by field labels.
+
+    Presidio and similar solutions use the same reversible per-token approach;
+    the fallback covers LLMs that paraphrase instead of repeating ``<TYPE_n>``.
+    """
+    if not token_map:
+        return DeanonymizeResult(content=content)
+
+    applied, missed = deanonymize_token_status(content, token_map)
+    result = deanonymize_assistant_content(content, token_map)
+    slots: List[str] = []
+    if missed:
+        result, slots = _semantic_slot_deanonymize(result, token_map, missed)
+    return DeanonymizeResult(
+        content=result,
+        tokens_restored=applied,
+        tokens_missed=missed,
+        slots_restored=slots,
+    )
+
+
+def inject_dlp_token_hint(
+    messages: List[Dict[str, Any]], token_map: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """Ask the LLM to preserve masked placeholders in the response."""
+    if not token_map:
+        return messages
+    msgs = [dict(m) for m in messages]
+    idx = _last_user_message_index(msgs)
+    if idx < 0:
+        return msgs
+    keys = ", ".join(sorted(token_map.keys()))
+    suffix = (
+        f"\n\n[Gateway DLP] Sensitive data masked as {keys}. "
+        "In your response, quote those placeholders exactly when referring to each value."
+    )
+    msgs[idx] = {**msgs[idx], "content": str(msgs[idx].get("content") or "") + suffix}
+    return msgs
