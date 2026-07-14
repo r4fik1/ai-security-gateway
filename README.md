@@ -62,6 +62,110 @@ FastAPI · Pydantic v2 · LiteLLM · spaCy (`en_core_web_sm` + `es_core_news_sm`
 
 ---
 
+## Dashboard tour
+
+The bundled **Streamlit dashboard** is a complete control panel to exercise and observe the gateway — no external tooling required. Here is a walkthrough of each area.
+
+### 🎮 Playground — attack the gateway interactively
+
+The playground is a multi-turn chat routed through the full pipeline (`Threat → DLP → LLM → deanonymize`). You toggle each control live and watch how the gateway reacts.
+
+![Playground security controls](screenshots/playground-security-config.png)
+*Per-conversation security controls: enable/disable Threat, DLP and outbound DLP, pick the L4 model and the NER entities to mask — all applied per request.*
+
+![Preconfigured attack selector](screenshots/playground-preconfigured-attack.png)
+*Each preconfigured case documents the layer it targets, the recommended configuration and how to interpret the expected outcome before you run it.*
+
+![Attack chat](screenshots/playground-chat.png)
+*The free-form chat sends prompts to the victim model through the gateway; multi-turn cases accumulate history to test crescendo/incremental attacks.*
+
+![Preconfigured attacks reference](screenshots/playground-attacks-reference.png)
+*A reference table of every built-in case: category, defense layer that should catch it, and the expected DLP/Threat behavior.*
+
+### 🧪 Automated evaluation — batch benchmarking
+
+Runs the full case battery **without controls vs. with the protected profile**, producing a reproducible report.
+
+![Automated evaluation](screenshots/automated-evaluation.png)
+*One click runs the complete suite (legitimate/anti-FP, Threat L2–L4, DLP inbound/outbound, advanced extraction) against the running gateway.*
+
+![Evaluation summary](screenshots/evaluation-summary.png)
+*KPI summary — pass/fail counts, success rate and per-category breakdown for the run.*
+
+![Latency by category](screenshots/evaluation-latency-by-category.png)
+*Average latency by category, comparing baseline vs. protected: inbound blocks short-circuit the request and often reduce latency.*
+
+![Detail by case](screenshots/evaluation-detail-by-case.png)
+*Case-by-case detail: layer hit, HTTP status and latency without vs. with controls, plus the block reason in the protected profile.*
+
+![Export for thesis/report](screenshots/evaluation-export.png)
+*Results export to JSON, CSV, a LaTeX table, PNG charts and a ready-to-share ZIP, with an auto-generated narrative summary.*
+
+### 📊 Metrics — operational observability
+
+Every request is persisted and aggregated, so you can see real defensive activity over time.
+
+![Metrics summary](screenshots/metrics-summary.png)
+*Headline metrics: total requests, overall latency, defensive interventions and defense rate.*
+
+![Latency by request type](screenshots/metrics-latency-by-type.png)
+*Latency broken down by final pipeline outcome — blocked inbound, defended (DLP), defended (outbound) and OK — with the underlying data table.*
+
+![Request history](screenshots/metrics-request-history.png)
+*Per-request history with the layer that acted and a phase-by-phase latency breakdown (DLP inbound · LLM · post-LLM).*
+
+### ⚙️ Configuration — providers, models and demo setup
+
+Configure the gateway and providers straight from the UI, without editing files or restarting.
+
+![Gateway configuration](screenshots/configuration-gateway.png)
+*Gateway Base URL with a live health indicator and one-click restart.*
+
+![Cloud models](screenshots/configuration-cloud-models.png)
+*Availability of cloud models based on configured credentials (OpenAI, Anthropic, Mistral).*
+
+![Session API keys](screenshots/configuration-cloud-keys.png)
+*Add per-session API keys to test cloud models from the dashboard without touching the gateway's `.env`.*
+
+![Ollama configuration](screenshots/configuration-ollama.png)
+*Local Ollama integration — connection status, installed models and the demo base model, for running everything with no cloud cost.*
+
+![Ollama model catalog](screenshots/configuration-ollama-catalog.png)
+*Download additional Ollama models directly from the catalog.*
+
+![Test models](screenshots/configuration-test-models.png)
+*The demo victim model `tfm-vuln`: a purpose-built LLM with embedded (fictional) honeytokens used to demonstrate extraction attacks.*
+
+![Generate demo model](screenshots/configuration-generate-model.png)
+*Generate the demo victim model from a base Ollama model in one click.*
+
+![Clean up models](screenshots/configuration-cleanup-models.png)
+*Housekeeping: remove downloaded bases or generated demo variants you no longer need.*
+
+### ℹ️ Information — built-in documentation
+
+An in-app guide explaining the architecture, defense layers and demo assets.
+
+![Architecture](screenshots/information-architecture.png)
+*The end-to-end request flow: client → gateway (Threat → DLP → LLM → deanonymize) → provider.*
+
+![Defense layers](screenshots/information-defense-layers.png)
+*Reference of every defense layer (L1 sanitization → L4 semantic classifier + DLP), when it acts and what it blocks.*
+
+![Demo models & honeytokens](screenshots/information-demo-models.png)
+*The honeytokens embedded in the demo victim model — 100% fictional data used to prove secret-leak detection.*
+
+![Attack catalog](screenshots/information-attack-catalog.png)
+*The full catalog of demo attacks grouped by theme (classic injection, DLP, advanced extraction, multi-turn, active defense).*
+
+![Dashboard guide](screenshots/information-dashboard-guide.png)
+*In-app guide to each dashboard tab and the cases included in the batch evaluation.*
+
+![Copyright & license](screenshots/information-copyright.png)
+*Authorship and license notice surfaced directly in the app, mirroring the repository's proprietary source-available terms.*
+
+---
+
 ## Quick start
 
 A single command brings up **gateway + dashboard** (Docker if available; otherwise local mode with `.venv`):
