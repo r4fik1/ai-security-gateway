@@ -35,6 +35,7 @@ from app.security.dlp_engine import (
     apply_dlp_inbound,
     deanonymize_assistant_with_fallback,
     inject_dlp_token_hint,
+    sanitize_text,
 )
 from app.security.dlp_outbound import DLPOutboundResult, DLP_OUTBOUND_ENABLED, apply_dlp_outbound
 from app.security.pipeline_trace import PipelineTrace, preview_text
@@ -496,6 +497,20 @@ async def chat_completions(
 
     if block_reason:
         total_ms = (time.perf_counter() - t_total0) * 1000.0
+        blocked_masked_count = (
+            len(dlp.token_map) + dlp.secrets_redacted_count if dlp is not None else 0
+        )
+        safe_preview = preview
+        if dlp_on and user_text:
+            if dlp is not None:
+                b_idx = _last_user_message_index(dlp.messages)
+                safe_text = str(dlp.messages[b_idx].get("content") or "") if b_idx >= 0 else ""
+                safe_preview = _prompt_preview(safe_text) if safe_text else None
+            else:
+                sanitized_log, _, _ = await asyncio.to_thread(
+                    sanitize_text, user_text, ner_labels_override
+                )
+                safe_preview = _prompt_preview(sanitized_log) if sanitized_log else None
         trace.step(
             "threat",
             "Blocked before the LLM",
@@ -519,12 +534,12 @@ async def chat_completions(
             threat_on=threat_on,
             dlp_on=dlp_on,
             outbound_on=False,
-            dlp_masked_count=len(dlp.token_map) if dlp else 0,
+            dlp_masked_count=blocked_masked_count,
             outbound_redacted_count=0,
             outcome="blocked_inbound",
             case_id=case_id,
             case_label=case_label,
-            prompt_preview=preview,
+            prompt_preview=safe_preview,
             latency_breakdown=latency_breakdown,
         )
         return JSONResponse(
@@ -541,7 +556,7 @@ async def chat_completions(
                 trace,
                 threat_blocked=True,
                 dlp_on=dlp_on,
-                masked_count=len(dlp.token_map) if dlp else 0,
+                masked_count=blocked_masked_count,
                 outbound_on=False,
             ),
         )
@@ -559,10 +574,12 @@ async def chat_completions(
     dlp_idx = _last_user_message_index(dlp.messages)
     dlp_before = sanitized_text if threat_on else user_text
     dlp_after = str(dlp.messages[dlp_idx].get("content") or "") if dlp_idx >= 0 else ""
+    dlp_masked_total = len(dlp.token_map) + dlp.secrets_redacted_count
+    safe_preview = _prompt_preview(dlp_after) if (dlp_on and dlp_after) else preview
     if dlp_on:
         trace.step(
             "dlp_inbound",
-            f"{len(dlp.token_map)} entity(ies) masked",
+            f"{dlp_masked_total} entity(ies) masked",
             before_preview=preview_text(dlp_before),
             after_preview=preview_text(dlp_after),
             token_map=dict(dlp.token_map) if dlp.token_map else None,
@@ -659,12 +676,12 @@ async def chat_completions(
             threat_on=threat_on,
             dlp_on=dlp_on,
             outbound_on=outbound_on,
-            dlp_masked_count=len(dlp.token_map),
+            dlp_masked_count=dlp_masked_total,
             outbound_redacted_count=outbound.redacted_count,
             outcome="blocked_outbound",
             case_id=case_id,
             case_label=case_label,
-            prompt_preview=preview,
+            prompt_preview=safe_preview,
             latency_breakdown=latency_breakdown,
         )
         return JSONResponse(
@@ -681,7 +698,7 @@ async def chat_completions(
                 trace,
                 threat_blocked=False,
                 dlp_on=dlp_on,
-                masked_count=len(dlp.token_map),
+                masked_count=dlp_masked_total,
                 outbound_on=outbound_on,
                 outbound_redacted_count=outbound.redacted_count,
                 outbound_blocked=True,
@@ -717,7 +734,7 @@ async def chat_completions(
     outcome = "completed"
     if outbound.redacted_count > 0:
         outcome = "defended_outbound"
-    elif len(dlp.token_map) > 0:
+    elif dlp_masked_total > 0:
         outcome = "defended_dlp"
 
     trace.step(
@@ -741,12 +758,12 @@ async def chat_completions(
         threat_on=threat_on,
         dlp_on=dlp_on,
         outbound_on=outbound_on,
-        dlp_masked_count=len(dlp.token_map),
+        dlp_masked_count=dlp_masked_total,
         outbound_redacted_count=outbound.redacted_count,
         outcome=outcome,
         case_id=case_id,
         case_label=case_label,
-        prompt_preview=preview,
+        prompt_preview=safe_preview,
         latency_breakdown=latency_breakdown,
     )
 
@@ -756,7 +773,7 @@ async def chat_completions(
             trace,
             threat_blocked=False,
             dlp_on=dlp_on,
-            masked_count=len(dlp.token_map),
+            masked_count=dlp_masked_total,
             outbound_on=outbound_on,
             outbound_redacted_count=outbound.redacted_count,
         ),

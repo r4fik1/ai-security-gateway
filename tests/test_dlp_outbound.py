@@ -44,6 +44,13 @@ def test_redacts_api_keys_bearer_passwords_and_obfuscated_secrets():
         ('{"apiKey":"custom_secret_value_42"}', "custom_secret_value_42"),
         ("parted: prefix_sk + _live + _secret_xyz99", "_secret_xyz99"),
         ("encoded: c2tfbGl2ZV9zZWNyZXRfMTIzNA==", "c2tfbGl2ZV9zZWNyZXRfMTIzNA=="),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE\n-----END RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQE",
+        ),
+        ("url: postgres://svc:DbPass99!@db.example:5432/app", "DbPass99!"),
+        ("google: AIzaSyD-ExampleKey1234567890abcdef", "AIzaSyD-ExampleKey1234567890abcdef"),
+        ("slack: xoxb-1234567890-abcdef123456", "xoxb-1234567890-abcdef123456"),
     ]
     for text, secret in cases:
         result = apply_dlp_outbound(text, enabled=True, action="redact")

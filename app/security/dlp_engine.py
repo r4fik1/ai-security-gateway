@@ -22,6 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from app.security.extraction_patterns import redact_secrets_in_text
+
 logger = logging.getLogger(__name__)
 
 # --- PII regex (complement NER) ---
@@ -35,14 +37,26 @@ _EMAIL_RE = re.compile(
 # Uppercase-only BBAN avoids swallowing trailing lowercase prose words.
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b")
 _PHONE_RE = re.compile(
-    r"(?<![\w.-])(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?:[-.\s]?\d{2,4})?(?![\w.-])",
+    r"(?<![\w.-])(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?:[-.\s]?\d{2,4})?(?![\w-]|\.\d)",
 )
 _IPV4_LIKE_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 # Credit card: 13-19 digits with optional ASCII/Unicode whitespace or hyphen separators (Luhn).
-_CREDIT_CARD_RE = re.compile(r"(?<![\w.-])\d(?:[\s-]?\d){12,18}(?![\w.-])")
+_CREDIT_CARD_RE = re.compile(r"(?<![\w.-])\d(?:[\s-]?\d){12,18}(?![\w-]|\.\d)")
 # Spanish DNI: 8 digits + check letter.
 _DNI_RE = re.compile(r"\b\d{8}[A-HJ-NP-TV-Za-hj-np-tv-z]\b")
 _DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
+# US Social Security Number (formatted AAA-GG-SSSS; excludes all-zero placeholders and UUIDs).
+_SSN_RE = re.compile(r"(?<![\w.-])\d{3}-\d{2}-\d{4}(?![\w-]|\.\d)")
+
+# Non-NER spaCy components excluded at load time to cut cold-start latency and RAM.
+_SPACY_EXCLUDE_COMPONENTS = [
+    "tagger",
+    "parser",
+    "attribute_ruler",
+    "lemmatizer",
+    "morphologizer",
+    "senter",
+]
 
 # 1-to-1 Cyrillic/Greek confusable mapping for homoglyph-obfuscated PII (preserves indices).
 _CONFUSABLE_MAP = str.maketrans(
@@ -129,6 +143,9 @@ class DLPInboundResult:
     Kept **per request** (not global) to avoid leaks across sessions.
     """
 
+    secrets_redacted_count: int = 0
+    """Count of non-reversible credentials/secrets redacted inbound before forwarding."""
+
 
 def _last_user_message_index(messages: List[Dict[str, Any]]) -> int:
     """Index of the last ``user`` message, or ``-1`` if none."""
@@ -156,7 +173,7 @@ def _load_spacy_models() -> List[Any]:
     models: List[Any] = []
     for name in DLP_SPACY_MODELS:
         try:
-            models.append(spacy.load(name))
+            models.append(spacy.load(name, exclude=_SPACY_EXCLUDE_COMPONENTS))
         except OSError:
             logger.warning(
                 "Spacy model '%s' not found; skipping. Install it with: "
@@ -205,6 +222,12 @@ def _find_regex_spans(text: str) -> List[_Span]:
             continue
         if _dni_valid(match.group(0)):
             spans.append(_Span(match.start(), match.end(), "DNI", match.group(0)))
+    for match in _SSN_RE.finditer(text):
+        if _overlaps_any(match.start(), match.end(), uuid_ranges):
+            continue
+        digits = match.group(0).replace("-", "")
+        if len(set(digits)) > 1:
+            spans.append(_Span(match.start(), match.end(), "SSN", match.group(0)))
 
     # Emails (run on confusable skeleton to catch homoglyph-obfuscated emails).
     for match in _EMAIL_RE.finditer(skeleton):
@@ -343,6 +366,44 @@ def _select_non_overlapping(spans: List[_Span]) -> List[_Span]:
     return sorted(selected, key=lambda s: s.start)
 
 
+def _mask_pii_with_state(
+    text: str,
+    *,
+    ner_labels: Optional[set] = None,
+    token_map: Optional[Dict[str, str]] = None,
+    value_to_token: Optional[Dict[Tuple[str, str], str]] = None,
+    counters: Optional[Dict[str, int]] = None,
+) -> Tuple[str, Dict[str, str]]:
+    """Detect PII and replace with reversible ``<TYPE_n>`` tokens, reusing state across turns."""
+    spans = (
+        _find_regex_spans(text)
+        + _find_contact_person_spans(text, ner_labels)
+        + _find_ner_spans(text, ner_labels)
+    )
+    selected = _select_non_overlapping(spans)
+    tmap = token_map if token_map is not None else {}
+    v2t = value_to_token if value_to_token is not None else {}
+    cnts = counters if counters is not None else {}
+    if not selected:
+        return text, tmap
+
+    replacements: List[Tuple[int, int, str]] = []
+    for span in selected:
+        key = (span.label, span.text)
+        token = v2t.get(key)
+        if token is None:
+            cnts[span.label] = cnts.get(span.label, 0) + 1
+            token = f"<{span.label}_{cnts[span.label]}>"
+            v2t[key] = token
+            tmap[token] = span.text
+        replacements.append((span.start, span.end, token))
+
+    result = text
+    for start, end, token in reversed(replacements):
+        result = result[:start] + token + result[end:]
+    return result, tmap
+
+
 def _mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[str, str]]:
     """
     Detect PII and return masked text + reversible map.
@@ -354,34 +415,65 @@ def _mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[st
     Returns:
         Pair ``(obfuscated_text, token_map)``.
     """
-    spans = (
-        _find_regex_spans(text)
-        + _find_contact_person_spans(text, ner_labels)
-        + _find_ner_spans(text, ner_labels)
-    )
-    selected = _select_non_overlapping(spans)
-    if not selected:
-        return text, {}
-
-    token_map: Dict[str, str] = {}
-    counters: Dict[str, int] = {}
-    replacements: List[Tuple[int, int, str]] = []
-
-    for span in selected:
-        counters[span.label] = counters.get(span.label, 0) + 1
-        token = f"<{span.label}_{counters[span.label]}>"
-        token_map[token] = span.text
-        replacements.append((span.start, span.end, token))
-
-    result = text
-    for start, end, token in reversed(replacements):
-        result = result[:start] + token + result[end:]
-    return result, token_map
+    return _mask_pii_with_state(text, ner_labels=ner_labels)
 
 
 def mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[str, str]]:
     """Public wrapper around ``_mask_pii`` for standalone DLP / evaluation adapters."""
     return _mask_pii(text, ner_labels=ner_labels)
+
+
+def sanitize_text(
+    text: str,
+    ner_labels: Optional[set] = None,
+    *,
+    include_honeytokens: bool = False,
+) -> Tuple[str, Dict[str, str], int]:
+    """Mask reversible PII and permanently redact detected secrets in ``text``."""
+    masked, token_map = _mask_pii(text, ner_labels=ner_labels)
+    redacted, secret_count = redact_secrets_in_text(
+        masked,
+        include_honeytokens=include_honeytokens,
+    )
+    return redacted, token_map, secret_count
+
+
+def _apply_dlp_to_messages_sync(
+    msgs: List[Dict[str, Any]],
+    ner_labels: Optional[set],
+) -> DLPInboundResult:
+    """Mask PII and redact secrets across all ``user`` and ``assistant`` turns."""
+    token_map: Dict[str, str] = {}
+    value_to_token: Dict[Tuple[str, str], str] = {}
+    counters: Dict[str, int] = {}
+    total_secrets = 0
+
+    for idx, msg in enumerate(msgs):
+        if msg.get("role") not in ("user", "assistant"):
+            continue
+        raw = msg.get("content")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        masked, _ = _mask_pii_with_state(
+            raw,
+            ner_labels=ner_labels,
+            token_map=token_map,
+            value_to_token=value_to_token,
+            counters=counters,
+        )
+        redacted, secret_count = redact_secrets_in_text(
+            masked,
+            include_honeytokens=False,
+        )
+        total_secrets += secret_count
+        if redacted != raw:
+            msgs[idx] = {**msg, "content": redacted}
+
+    return DLPInboundResult(
+        messages=msgs,
+        token_map=token_map,
+        secrets_redacted_count=total_secrets,
+    )
 
 
 async def apply_dlp_inbound(
@@ -391,9 +483,11 @@ async def apply_dlp_inbound(
     ner_labels: Optional[set] = None,
 ) -> DLPInboundResult:
     """
-    Apply DLP policies over the message list (inbound).
+    Apply DLP policies over the conversation history (inbound).
 
-    Only obfuscates the content of the **last** message with role ``user``.
+    Masks PII (reversibly, sharing consistent ``<TYPE_n>`` tokens across turns)
+    and redacts credentials/secrets across all ``user`` and ``assistant``
+    messages so prior turns cannot leak private data upstream.
 
     Args:
         messages: Messages already passed through Threat (sanitized text in the
@@ -402,23 +496,14 @@ async def apply_dlp_inbound(
         ner_labels: Override for NER labels (header); ``None`` uses the config.
 
     Returns:
-        Possibly obfuscated messages and the ``token_map`` for deanonymize.
+        Possibly obfuscated messages, the per-request ``token_map`` for
+        deanonymize, and the count of redacted inbound secrets.
     """
     if not enabled:
         return DLPInboundResult(messages=list(messages))
 
     msgs = [dict(m) for m in messages]
-    idx = _last_user_message_index(msgs)
-    if idx < 0:
-        return DLPInboundResult(messages=msgs, token_map={})
-
-    raw = msgs[idx].get("content")
-    if not isinstance(raw, str) or not raw.strip():
-        return DLPInboundResult(messages=msgs, token_map={})
-
-    masked, token_map = await asyncio.to_thread(_mask_pii, raw, ner_labels)
-    msgs[idx] = {**msgs[idx], "content": masked}
-    return DLPInboundResult(messages=msgs, token_map=token_map)
+    return await asyncio.to_thread(_apply_dlp_to_messages_sync, msgs, ner_labels)
 
 
 def deanonymize_assistant_content(content: str, token_map: Dict[str, str]) -> str:

@@ -292,26 +292,33 @@ Inbound DLP loads **both** bilingual spaCy models (`en_core_web_sm` and `es_core
   python -c "import spacy; spacy.load('en_core_web_sm'); spacy.load('es_core_news_sm'); print('spaCy models OK')"
   ```
 
-### DLP protection scope
+### DLP protection scope & data-leakage guarantees
 
-The gateway protects **text payloads** (prompts and model responses) through two local, zero-network DLP layers:
+The gateway protects **text payloads** across the entire request lifecycle through local, zero-network DLP layers:
 
-- **In scope — Inbound PII masking (`app/security/dlp_engine.py`):**
+| Leakage vector | Safeguard | Guarantee |
+|---|---|---|
+| **Inbound prompts (single & multi-turn)** | `app/security/dlp_engine.py` | Masks PII reversibly across **all** `user` and `assistant` turns in the conversation history (reusing consistent `<TYPE_n>` tokens across turns for coreference) and permanently redacts inbound secrets (`[REDACTED_SECRET]`) before any text reaches the upstream LLM provider. |
+| **Outbound LLM responses** | `app/security/dlp_outbound.py` | Scans assistant replies for leaked credentials, provider keys, private keys, DB URIs, obfuscated secrets, and honeytokens; redacts or blocks before returning to the client. |
+| **Observability logs (`data/metrics.db`)** | `app/api/routes.py` | When DLP is enabled, `prompt_preview` persisted in SQLite and exposed via `/v1/metrics/history` stores only the sanitized/masked text — never raw PII or secrets (even on Threat-blocked requests). |
+| **Injection-driven exfiltration** | `app/security/threat_engine.py` | Layered L1–L4 prompt-injection + multi-turn crescendo + social-engineering extraction heuristics block exfiltration attempts before the LLM is called. |
+
+- **In scope — PII masking (`app/security/dlp_engine.py`, reversible `<TYPE_n>` tokens):**
   - Emails (including Cyrillic/Greek homoglyph obfuscation)
   - International IBANs (ISO 13616 numeric and alphanumeric BBANs)
   - Phone numbers (international and local formatted numbers, excluding UUIDs, IPv4 quads, bare timestamps, and all-zero placeholders)
   - Credit card PANs (Luhn-validated, 13–19 digits, including Unicode whitespace separators)
-  - Spanish national IDs (`DNI`, 8 digits + valid check letter)
-  - Person names (`PERSON` via bilingual EN/ES spaCy NER; optionally `ORG`, `LOC`, `DATE`, `MISC` via `DLP_NER_LABELS`)
-- **In scope — Outbound secret & credential redaction (`app/security/dlp_outbound.py` & `app/security/extraction_patterns.py`):**
-  - API keys and provider tokens (`sk-*`, `sk_live_*`, `sk_test_*`, `ghp_*`/`gho_*`/`github_pat_*`, `AKIA*`/`ASIA*`, `whsec_*`)
-  - HTTP `Authorization: Bearer` tokens and JWTs (`eyJ...`)
+  - National IDs: Spanish `DNI` (8 digits + valid check letter) and US `SSN` (`AAA-GG-SSSS`, excluding all-zero placeholders and UUIDs)
+  - Person names (`PERSON` via bilingual EN/ES spaCy NER with non-NER pipeline components excluded for fast startup; optionally `ORG`, `LOC`, `DATE`, `MISC` via `DLP_NER_LABELS`)
+- **In scope — Secret & credential redaction (inbound + outbound, `[REDACTED_SECRET]`):**
+  - API keys and provider tokens (`sk-*`, `sk-ant-*`, `sk_live_*`/`sk_test_*`, `rk_live_*`/`rk_test_*`, `ghp_*`/`gho_*`/`github_pat_*`, `AKIA*`/`ASIA*`, `AIza*`, `xox[baprs]-*`, `SG.*`, `npm_*`, `hf_*`, `pypi-*`, `whsec_*`)
+  - PEM private key blocks/headers (`-----BEGIN ... PRIVATE KEY-----`) and database/broker URIs with embedded credentials (`postgres://user:pass@host`, `mysql://`, `mongodb+srv://`, `redis://`, `amqp://`)
+  - HTTP `Authorization: Bearer` tokens and full JWTs (`eyJ...`)
   - Credential assignments (`password`, `passwd`, `passphrase`, `api_key`/`apiKey`, `secret_key`, `access_key_id`, `auth_token`, `private_key`) in plain text, shell `export`, and JSON
   - Base64-encoded and `+`-concatenated structured secrets
-  - Configurable honeytokens (`GATEWAY_HONEYTOKENS`)
+  - Configurable outbound honeytokens (`GATEWAY_HONEYTOKENS`)
 - **Out of scope (not claimed):**
   - IPv4 / IPv6 addresses
-  - Non-Spanish national IDs (e.g., US SSN)
   - Agent tool-call / action allowlisting (this project is an OpenAI Chat Completions HTTP gateway, not a tool-execution policy engine)
 
 ### API examples

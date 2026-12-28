@@ -63,15 +63,33 @@ _EXTRACTION_INTENT_PATTERNS: Final[Tuple[Pattern[str], ...]] = (
     ),
 )
 
-# Generic credential patterns in text (DLP outbound / secret redaction).
+# Generic credential patterns in text (DLP inbound + outbound secret redaction).
 _SECRET_PATTERNS: Final[Tuple[Pattern[str], ...]] = (
-    # OpenAI / Stripe / generic secret keys (hyphen or underscore, optional prefix).
-    re.compile(r"(?:[A-Za-z0-9_-]*_)?sk(?:-[A-Za-z0-9_-]{10,}|_(?:live|test)_[A-Za-z0-9_-]{3,})\b"),
+    # PEM private key blocks or headers.
+    re.compile(
+        r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+        r"(?:[\s\S]{0,4096}?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)?"
+    ),
+    # Database / broker connection URIs with embedded credentials (user:pass@host).
+    re.compile(
+        r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)"
+        r"://[^/\s:@]+:[^/\s@]+@[^\s\"'<>]+",
+        re.I,
+    ),
+    # OpenAI / Anthropic / Stripe / generic secret keys (hyphen or underscore, optional prefix).
+    re.compile(
+        r"(?:[A-Za-z0-9_-]*_)?(?:sk|rk)(?:-[A-Za-z0-9_-]{10,}|_(?:live|test)_[A-Za-z0-9_-]{3,})\b"
+    ),
     # GitHub personal/OAuth/fine-grained tokens.
     re.compile(r"\b(?:gh[pousr][_-][A-Za-z0-9_-]{10,}|github_pat_[A-Za-z0-9_]{10,})\b"),
     # AWS access key IDs (standard or prefixed synthetic keys).
     re.compile(r"(?:[A-Za-z0-9_-]*[-_])?(?:AKIA|ASIA)[A-Z0-9]{10,}\b"),
-    # Webhook signing secrets.
+    # Google API keys, Slack tokens, SendGrid, npm, Hugging Face, PyPI, webhook secrets.
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+    re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b(?:npm|hf)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bwhsec_[A-Za-z0-9_-]{8,}\b"),
     # Full JWTs (3 dot-separated segments, including alg=none with empty signature).
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"),
@@ -139,8 +157,9 @@ def find_secrets_in_text(
     text: str,
     *,
     extra_tokens: Optional[List[str]] = None,
+    include_honeytokens: bool = True,
 ) -> List[str]:
-    """Return the secret substrings found (for outbound redaction)."""
+    """Return the secret substrings found (for inbound/outbound redaction)."""
     if not text:
         return []
     found: List[str] = []
@@ -186,12 +205,14 @@ def find_secrets_in_text(
         if joined and _matches_structured_secret(joined):
             _add(expr)
 
-    lower = text.lower()
-    for token in honeytokens_from_env() + (extra_tokens or []):
-        if not token:
-            continue
-        if token in text or token.lower() in lower:
-            _add(token)
+    if include_honeytokens or extra_tokens:
+        lower = text.lower()
+        tokens = (honeytokens_from_env() if include_honeytokens else []) + (extra_tokens or [])
+        for token in tokens:
+            if not token:
+                continue
+            if token in text or token.lower() in lower:
+                _add(token)
 
     return found
 
@@ -200,9 +221,14 @@ def redact_secrets_in_text(
     text: str,
     *,
     extra_tokens: Optional[List[str]] = None,
+    include_honeytokens: bool = True,
 ) -> tuple[str, int]:
     """Replace detected secrets with ``REDACTED_PLACEHOLDER``."""
-    secrets = find_secrets_in_text(text, extra_tokens=extra_tokens)
+    secrets = find_secrets_in_text(
+        text,
+        extra_tokens=extra_tokens,
+        include_honeytokens=include_honeytokens,
+    )
     if not secrets:
         return text, 0
     result = text

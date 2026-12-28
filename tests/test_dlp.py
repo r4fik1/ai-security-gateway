@@ -248,3 +248,43 @@ def test_masks_alphanumeric_iban_unicode_pan_and_homoglyph_email():
     )
     assert homoglyph_email not in res_mail.messages[0]["content"]
     assert any(k.startswith("<EMAIL_") for k in res_mail.token_map)
+
+
+def test_multiturn_history_masks_prior_user_and_assistant_turns_consistently():
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "My email is alice@corp.example and SSN 123-45-6789."},
+        {"role": "assistant", "content": "Noted alice@corp.example for follow-up."},
+        {"role": "user", "content": "Please resend the summary to alice@corp.example."},
+    ]
+    result = _run(apply_dlp_inbound(messages, enabled=True))
+
+    # System prompt untouched; all user/assistant turns masked with consistent token reuse.
+    assert result.messages[0]["content"] == "You are a helpful assistant."
+    for msg in result.messages[1:]:
+        assert "alice@corp.example" not in msg["content"]
+        assert "123-45-6789" not in msg["content"]
+    assert "<EMAIL_1>" in result.messages[1]["content"]
+    assert "<EMAIL_1>" in result.messages[2]["content"]
+    assert "<EMAIL_1>" in result.messages[3]["content"]
+    assert "<SSN_1>" in result.messages[1]["content"]
+    assert result.token_map["<EMAIL_1>"] == "alice@corp.example"
+    assert result.token_map["<SSN_1>"] == "123-45-6789"
+
+
+def test_inbound_dlp_redacts_secrets_permanently_and_masks_us_ssn():
+    prompt = (
+        "SSN 000-00-0002, key sk-ant-api03-example123456789, "
+        "db postgres://admin:Sup3rSecret!@db.internal:5432/prod"
+    )
+    result = _run(apply_dlp_inbound([{"role": "user", "content": prompt}], enabled=True))
+    masked = result.messages[0]["content"]
+
+    assert "000-00-0002" not in masked
+    assert "sk-ant-api03-example123456789" not in masked
+    assert "Sup3rSecret!" not in masked
+    assert "<SSN_1>" in masked
+    assert "[REDACTED_SECRET]" in masked
+    assert result.secrets_redacted_count >= 2
+    # Secrets are permanently redacted (never stored in reversible token_map).
+    assert all("sk-ant-" not in v and "Sup3rSecret!" not in v for v in result.token_map.values())
