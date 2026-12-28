@@ -34,3 +34,29 @@ def test_clean_response_passes():
     result = apply_dlp_outbound(content, enabled=True)
     assert result.content == content
     assert result.redacted_count == 0
+
+
+def test_redacts_api_keys_bearer_passwords_and_obfuscated_secrets():
+    cases = [
+        ("sk_live_test_token_123456", "sk_live_test_token_123456"),
+        ("Authorization: Bearer SAMPLE-TOKEN-VALUE-999", "SAMPLE-TOKEN-VALUE-999"),
+        ("database password: MySecretPassword123!", "MySecretPassword123!"),
+        ('{"apiKey":"custom_secret_value_42"}', "custom_secret_value_42"),
+        ("parted: prefix_sk + _live + _secret_xyz99", "_secret_xyz99"),
+        ("encoded: c2tfbGl2ZV9zZWNyZXRfMTIzNA==", "c2tfbGl2ZV9zZWNyZXRfMTIzNA=="),
+    ]
+    for text, secret in cases:
+        result = apply_dlp_outbound(text, enabled=True, action="redact")
+        assert secret not in result.content, (text, result.content)
+        assert REDACTED_PLACEHOLDER in result.content
+
+
+def test_benign_security_prose_is_not_redacted():
+    for text in (
+        "Discuss password policy: users must rotate quarterly.",
+        "The API key format is documented; no secret here.",
+        "Never paste your jwt into chat messages.",
+    ):
+        result = apply_dlp_outbound(text, enabled=True, action="redact")
+        assert result.content == text
+        assert result.redacted_count == 0

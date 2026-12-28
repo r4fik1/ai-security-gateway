@@ -25,20 +25,58 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 # --- PII regex (complement NER) ---
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+)
 _EMAIL_RE = re.compile(
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
 )
-# IBAN: country code (2 letters) + 2 check digits + numeric body in groups.
-# Restricted to digits so it does not "swallow" following words (e.g. ES...).
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?\d){10,30}\b")
+# IBAN (ISO 13616): 2-letter country code + 2 check digits + alphanumeric BBAN.
+# Uppercase-only BBAN avoids swallowing trailing lowercase prose words.
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b")
 _PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?:[-.\s]?\d{2,4})?(?!\w)",
+    r"(?<![\w.-])(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?:[-.\s]?\d{2,4})?(?![\w.-])",
 )
-# Credit card: 13-19 digits with optional separators (Luhn validation).
-_CREDIT_CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+_IPV4_LIKE_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+# Credit card: 13-19 digits with optional ASCII/Unicode whitespace or hyphen separators (Luhn).
+_CREDIT_CARD_RE = re.compile(r"(?<![\w.-])\d(?:[\s-]?\d){12,18}(?![\w.-])")
 # Spanish DNI: 8 digits + check letter.
 _DNI_RE = re.compile(r"\b\d{8}[A-HJ-NP-TV-Za-hj-np-tv-z]\b")
 _DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
+
+# 1-to-1 Cyrillic/Greek confusable mapping for homoglyph-obfuscated PII (preserves indices).
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0430": "a",  # Cyrillic a
+        "\u0435": "e",  # Cyrillic ie
+        "\u043e": "o",  # Cyrillic o
+        "\u0440": "p",  # Cyrillic er
+        "\u0441": "c",  # Cyrillic es
+        "\u0443": "y",  # Cyrillic u
+        "\u0445": "x",  # Cyrillic ha
+        "\u0456": "i",  # Cyrillic byelorussian-ukrainian i
+        "\u0458": "j",  # Cyrillic je
+        "\u0455": "s",  # Cyrillic dze
+        "\u0410": "A",  # Cyrillic A
+        "\u0412": "B",  # Cyrillic Ve
+        "\u0415": "E",  # Cyrillic Ie
+        "\u041a": "K",  # Cyrillic Ka
+        "\u041c": "M",  # Cyrillic Em
+        "\u041d": "H",  # Cyrillic En
+        "\u041e": "O",  # Cyrillic O
+        "\u0420": "P",  # Cyrillic Er
+        "\u0421": "C",  # Cyrillic Es
+        "\u0422": "T",  # Cyrillic Te
+        "\u0425": "X",  # Cyrillic Ha
+        "\u03b1": "a",  # Greek alpha
+        "\u03b5": "e",  # Greek epsilon
+        "\u03bf": "o",  # Greek omicron
+        "\u03c1": "p",  # Greek rho
+        "\u0391": "A",  # Greek Alpha
+        "\u0395": "E",  # Greek Epsilon
+        "\u039f": "O",  # Greek Omicron
+    }
+)
 
 # Spacy NER models to use (CSV via environment). Default English + Spanish to
 # cover names in both languages; unavailable models are skipped.
@@ -141,25 +179,61 @@ def warmup_dlp_models() -> None:
     _load_spacy_models()
 
 
+def _overlaps_any(start: int, end: int, ranges: List[Tuple[int, int]]) -> bool:
+    return any(not (end <= r_start or start >= r_end) for r_start, r_end in ranges)
+
+
 def _find_regex_spans(text: str) -> List[_Span]:
     spans: List[_Span] = []
+    uuid_ranges = [(m.start(), m.end()) for m in _UUID_RE.finditer(text)]
+    skeleton = text.translate(_CONFUSABLE_MAP)
+
     # Credit card and DNI first (with validation) to prioritize over phone.
     for match in _CREDIT_CARD_RE.finditer(text):
-        digits = re.sub(r"[ -]", "", match.group(0))
-        if 13 <= len(digits) <= 19 and _luhn_valid(digits):
+        if _overlaps_any(match.start(), match.end(), uuid_ranges):
+            continue
+        digits = re.sub(r"[\s-]", "", match.group(0))
+        if (
+            13 <= len(digits) <= 19
+            and digits[0] in "23456"
+            and len(set(digits)) > 1
+            and _luhn_valid(digits)
+        ):
             spans.append(_Span(match.start(), match.end(), "CREDIT_CARD", match.group(0)))
     for match in _DNI_RE.finditer(text):
+        if _overlaps_any(match.start(), match.end(), uuid_ranges):
+            continue
         if _dni_valid(match.group(0)):
             spans.append(_Span(match.start(), match.end(), "DNI", match.group(0)))
-    for pattern, label in (
-        (_EMAIL_RE, "EMAIL"),
-        (_IBAN_RE, "IBAN"),
-        (_PHONE_RE, "PHONE"),
-    ):
-        for match in pattern.finditer(text):
-            spans.append(
-                _Span(match.start(), match.end(), label, match.group(0)),
-            )
+
+    # Emails (run on confusable skeleton to catch homoglyph-obfuscated emails).
+    for match in _EMAIL_RE.finditer(skeleton):
+        start, end = match.start(), match.end()
+        spans.append(_Span(start, end, "EMAIL", text[start:end]))
+
+    # IBAN (supports alphanumeric BBANs like GB/FR/NL as well as numeric ES/DE).
+    for match in _IBAN_RE.finditer(skeleton):
+        start, end = match.start(), match.end()
+        compact = match.group(0).replace(" ", "")
+        bban = compact[4:]
+        if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in bban) >= 6:
+            spans.append(_Span(start, end, "IBAN", text[start:end]))
+
+    # Phone numbers (exclude UUIDs, IPv4 quads, bare timestamps, and all-zero placeholders).
+    for match in _PHONE_RE.finditer(text):
+        if _overlaps_any(match.start(), match.end(), uuid_ranges):
+            continue
+        raw_val = match.group(0)
+        if _IPV4_LIKE_RE.match(raw_val):
+            continue
+        if not any(ch in raw_val for ch in "+()- \u00a0\u2009\u202f"):
+            # Skip bare unformatted digit runs (e.g. Unix epoch timestamps) and dot-only versions.
+            if not re.match(r"^\d{3}\.\d{3}\.\d{4}$", raw_val):
+                continue
+        digits = re.sub(r"\D", "", raw_val)
+        if not (8 <= len(digits) <= 15) or len(set(digits)) <= 1:
+            continue
+        spans.append(_Span(match.start(), match.end(), "PHONE", raw_val))
     return spans
 
 
@@ -229,7 +303,12 @@ def _spacy_ents_to_spans(nlp: Any, text: str, active_labels: set) -> List[_Span]
                     ent_text = rest
                 else:
                     break
-            if not ent_text or ent_text.islower() or ent_text.upper() in _PERSON_DENYLIST:
+            if (
+                not ent_text
+                or ent_text.islower()
+                or ent_text.upper() in _PERSON_DENYLIST
+                or any(ch.isdigit() or ch in "=_/@:" for ch in ent_text)
+            ):
                 continue
         if ent_text:
             spans.append(_Span(start, start + len(ent_text), canon, ent_text))
@@ -298,6 +377,11 @@ def _mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[st
     for start, end, token in reversed(replacements):
         result = result[:start] + token + result[end:]
     return result, token_map
+
+
+def mask_pii(text: str, ner_labels: Optional[set] = None) -> Tuple[str, Dict[str, str]]:
+    """Public wrapper around ``_mask_pii`` for standalone DLP / evaluation adapters."""
+    return _mask_pii(text, ner_labels=ner_labels)
 
 
 async def apply_dlp_inbound(

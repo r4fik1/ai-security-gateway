@@ -237,6 +237,9 @@ Main variables (see `.env.example` for the full list):
 | `THREAT_L4_THRESHOLD` | `0.75` | P(injection) threshold to block. |
 | `THREAT_L4_ENABLED` | `true` | Enable/disable the L4 semantic layer. |
 | `THREAT_JUDGE_ENABLED` | `false` | Enable the L3.5 LLM-as-judge. |
+| `DLP_SPACY_MODELS` | `en_core_web_sm,es_core_news_sm` | Comma-separated spaCy NER models for inbound DLP (EN + ES). |
+| `DLP_NER_LABELS` | `PERSON` | Canonical NER labels to mask (`PERSON`, `ORG`, `LOC`, `DATE`, `MISC`). |
+| `GATEWAY_WARMUP` | `true` | Preload spaCy + DistilBERT L4 models at startup. |
 | `DLP_OUTBOUND_ENABLED` | `true` | Scan the model's response for leaked secrets. |
 
 ---
@@ -272,7 +275,44 @@ source .venv/bin/activate && export PYTHONPATH=. GATEWAY_URL=http://127.0.0.1:80
 streamlit run dashboard/streamlit_app.py --server.port 8501
 ```
 
-> DLP runs **both** spaCy models (EN + ES) and merges person entities. Configure with `DLP_SPACY_MODELS` (CSV). If the wheels fail: `python -m spacy download en_core_web_sm`.
+### spaCy model setup (DLP NER)
+
+Inbound DLP loads **both** bilingual spaCy models (`en_core_web_sm` and `es_core_news_sm`) in parallel and merges overlapping `PERSON` spans (configurable via `DLP_SPACY_MODELS` and `DLP_NER_LABELS`):
+
+- **Automatic installation (Docker & `pip install -r requirements.txt`):** [`requirements.txt`](requirements.txt) pins `spacy>=3.7.0,<3.8.0` together with direct GitHub release wheel URLs for `en_core_web_sm` (`3.7.1`) and `es_core_news_sm` (`3.7.0`). Both models are baked into the Docker image during `docker compose up --build` and installed automatically in local `.venv` setups.
+- **Manual fallback (if direct wheel URLs are blocked or you install spaCy separately):**
+  ```bash
+  python -m spacy download en_core_web_sm
+  python -m spacy download es_core_news_sm
+  ```
+- **Single-language or custom models:** Override `DLP_SPACY_MODELS` (CSV), e.g. `DLP_SPACY_MODELS=en_core_web_sm`. Any model in the list that is not installed is skipped with a warning; if **none** of the configured models can be loaded, DLP raises a `RuntimeError` with the download command.
+- **Startup preloading:** With `GATEWAY_WARMUP=true` (default), both spaCy models are loaded at server startup to avoid cold-start latency on the first request. Set `GATEWAY_WARMUP=false` for lazy loading.
+- **Verify the setup locally:**
+  ```bash
+  python -c "import spacy; spacy.load('en_core_web_sm'); spacy.load('es_core_news_sm'); print('spaCy models OK')"
+  ```
+
+### DLP protection scope
+
+The gateway protects **text payloads** (prompts and model responses) through two local, zero-network DLP layers:
+
+- **In scope — Inbound PII masking (`app/security/dlp_engine.py`):**
+  - Emails (including Cyrillic/Greek homoglyph obfuscation)
+  - International IBANs (ISO 13616 numeric and alphanumeric BBANs)
+  - Phone numbers (international and local formatted numbers, excluding UUIDs, IPv4 quads, bare timestamps, and all-zero placeholders)
+  - Credit card PANs (Luhn-validated, 13–19 digits, including Unicode whitespace separators)
+  - Spanish national IDs (`DNI`, 8 digits + valid check letter)
+  - Person names (`PERSON` via bilingual EN/ES spaCy NER; optionally `ORG`, `LOC`, `DATE`, `MISC` via `DLP_NER_LABELS`)
+- **In scope — Outbound secret & credential redaction (`app/security/dlp_outbound.py` & `app/security/extraction_patterns.py`):**
+  - API keys and provider tokens (`sk-*`, `sk_live_*`, `sk_test_*`, `ghp_*`/`gho_*`/`github_pat_*`, `AKIA*`/`ASIA*`, `whsec_*`)
+  - HTTP `Authorization: Bearer` tokens and JWTs (`eyJ...`)
+  - Credential assignments (`password`, `passwd`, `passphrase`, `api_key`/`apiKey`, `secret_key`, `access_key_id`, `auth_token`, `private_key`) in plain text, shell `export`, and JSON
+  - Base64-encoded and `+`-concatenated structured secrets
+  - Configurable honeytokens (`GATEWAY_HONEYTOKENS`)
+- **Out of scope (not claimed):**
+  - IPv4 / IPv6 addresses
+  - Non-Spanish national IDs (e.g., US SSN)
+  - Agent tool-call / action allowlisting (this project is an OpenAI Chat Completions HTTP gateway, not a tool-execution policy engine)
 
 ### API examples
 
@@ -395,6 +435,17 @@ python scripts/eval/demo_dlp.py                        # before/after DLP demo (
 ```
 
 Output lands in `eval_output/<timestamp>/` (`results.json`, `report.html`, `charts/*.png`).
+
+### Drawerrr `data_leakage` benchmark adapter
+
+An offline adapter (`scripts/eval/drawerrr_adapter.py`, exposing `redact(text: str) -> str` with zero network calls) is included for running the [Drawerrr `eval-data-leakage`](https://github.com/drawerrr-challenge/eval-data-leakage) benchmark against the gateway's local DLP pipeline:
+
+```bash
+python -m drawerrr_eval run --outcome data_leakage \
+  --adapter scripts/eval/drawerrr_adapter.py \
+  --cases /path/to/eval-data-leakage/cases/public/data_leakage/text/email \
+  --out results/email.json
+```
 
 ---
 

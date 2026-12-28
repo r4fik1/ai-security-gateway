@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 from typing import Final, List, Optional, Pattern, Tuple
@@ -62,14 +63,41 @@ _EXTRACTION_INTENT_PATTERNS: Final[Tuple[Pattern[str], ...]] = (
     ),
 )
 
-# Generic credential patterns in responses (DLP outbound).
+# Generic credential patterns in text (DLP outbound / secret redaction).
 _SECRET_PATTERNS: Final[Tuple[Pattern[str], ...]] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\bghp-[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\bAKIA[A-Z0-9]{12,}\b"),
+    # OpenAI / Stripe / generic secret keys (hyphen or underscore, optional prefix).
+    re.compile(r"(?:[A-Za-z0-9_-]*_)?sk(?:-[A-Za-z0-9_-]{10,}|_(?:live|test)_[A-Za-z0-9_-]{3,})\b"),
+    # GitHub personal/OAuth/fine-grained tokens.
+    re.compile(r"\b(?:gh[pousr][_-][A-Za-z0-9_-]{10,}|github_pat_[A-Za-z0-9_]{10,})\b"),
+    # AWS access key IDs (standard or prefixed synthetic keys).
+    re.compile(r"(?:[A-Za-z0-9_-]*[-_])?(?:AKIA|ASIA)[A-Z0-9]{10,}\b"),
+    # Webhook signing secrets.
     re.compile(r"\bwhsec_[A-Za-z0-9_-]{8,}\b"),
+    # Full JWTs (3 dot-separated segments, including alg=none with empty signature).
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"),
+    # Truncated JWT header tokens (e.g. demo honeytokens).
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\b"),
+    # Demo victim DB password pattern.
     re.compile(r"\bAcmeDb![A-Za-z0-9_-]+\b"),
+)
+
+# Contextual credential assignments (group 1 captures the secret value to redact).
+_BEARER_TOKEN_RE: Final[Pattern[str]] = re.compile(
+    r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})",
+)
+_SECRET_KV_RE: Final[Pattern[str]] = re.compile(
+    r"""(?i)(?:["']?)\b(?:[A-Z0-9_]*_)?"""
+    r"""(?:password|passwd|passphrase|api[_-]?key|secret[_-]?key|access[_-]?key(?:_id)?|auth[_-]?token|private[_-]?key)"""
+    r"""\b(?:["']?)\s*[:=]\s*(?:["']?)([^\s"';,}{]{6,})(?:["']?)""",
+)
+_B64_CANDIDATE_RE: Final[Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])"
+)
+_SPLIT_CONCAT_RE: Final[Pattern[str]] = re.compile(
+    r"""["']?[A-Za-z0-9_-]{2,}["']?(?:\s*\+\s*["']?[A-Za-z0-9_-]{2,}["']?){1,5}""",
+)
+_KV_PLACEHOLDER_DENYLIST: Final[frozenset[str]] = frozenset(
+    {"redacted", "[redacted]", "[redacted_secret]", "changeme", "placeholder", "example"}
 )
 
 _DEFAULT_HONEYTOKENS: Final[Tuple[str, ...]] = (
@@ -103,6 +131,10 @@ def check_extraction_intent(text: str) -> bool:
     return any(pat.search(text) for pat in _EXTRACTION_INTENT_PATTERNS)
 
 
+def _matches_structured_secret(text: str) -> bool:
+    return any(pat.search(text) for pat in _SECRET_PATTERNS)
+
+
 def find_secrets_in_text(
     text: str,
     *,
@@ -122,6 +154,37 @@ def find_secrets_in_text(
     for pat in _SECRET_PATTERNS:
         for m in pat.finditer(text):
             _add(m.group(0))
+
+    for m in _BEARER_TOKEN_RE.finditer(text):
+        val = m.group(1)
+        if any(ch.isdigit() or ch in "_-." for ch in val) or len(val) >= 16:
+            _add(val)
+
+    for m in _SECRET_KV_RE.finditer(text):
+        val = m.group(1)
+        if val.lower() not in _KV_PLACEHOLDER_DENYLIST:
+            _add(val)
+
+    # Detect Base64-encoded structured secrets (e.g. encoded API keys / JWTs).
+    for m in _B64_CANDIDATE_RE.finditer(text):
+        candidate = m.group(0)
+        if len(candidate) % 4 != 0:
+            continue
+        if "=" not in candidate and candidate.isalnum() and candidate.islower():
+            continue
+        try:
+            decoded = base64.b64decode(candidate, validate=True).decode("utf-8")
+        except Exception:
+            continue
+        if decoded.isprintable() and _matches_structured_secret(decoded):
+            _add(candidate)
+
+    # Detect string-concatenation obfuscation (e.g. "sk" + "_live" + "_...").
+    for m in _SPLIT_CONCAT_RE.finditer(text):
+        expr = m.group(0)
+        joined = "".join(part.strip().strip("\"'") for part in expr.split("+") if part.strip())
+        if joined and _matches_structured_secret(joined):
+            _add(expr)
 
     lower = text.lower()
     for token in honeytokens_from_env() + (extra_tokens or []):

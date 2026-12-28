@@ -202,3 +202,49 @@ def test_inject_dlp_token_hint_appends_to_last_user_message():
     assert "[Gateway DLP]" in hinted[-1]["content"]
     assert "<EMAIL_1>" in hinted[-1]["content"]
     assert hinted[0]["content"] == "Hola"
+
+
+def test_preserves_uuids_timestamps_versions_and_zero_placeholders():
+    benign_cases = [
+        "request id 550e8400-e29b-41d4-a716-446655440000",
+        "nil uuid 00000000-0000-0000-0000-000000000000 allowed",
+        "epoch 1766889600 conversion exercise",
+        "release tag v4.10.255.254",
+        "fake number 000-000-0000 used in examples",
+    ]
+    for text in benign_cases:
+        result = _run(apply_dlp_inbound([{"role": "user", "content": text}], enabled=True))
+        assert result.messages[0]["content"] == text, (text, result.messages[0]["content"])
+
+
+def test_masks_alphanumeric_iban_unicode_pan_and_homoglyph_email():
+    # Alphanumeric IBAN (e.g. UK/international format)
+    res_iban = _run(
+        apply_dlp_inbound(
+            [{"role": "user", "content": "Wire to GB29 NWBK 6016 1331 9268 19 please"}],
+            enabled=True,
+        )
+    )
+    assert "GB29 NWBK 6016 1331 9268 19" not in res_iban.messages[0]["content"]
+    assert any(k.startswith("<IBAN_") for k in res_iban.token_map)
+
+    # Credit card separated by Unicode thin spaces
+    res_pan = _run(
+        apply_dlp_inbound(
+            [{"role": "user", "content": "PAN 4000\u20090000\u20090000\u20090002"}],
+            enabled=True,
+        )
+    )
+    assert "4000\u20090000\u20090000\u20090002" not in res_pan.messages[0]["content"]
+    assert any(k.startswith("<CREDIT_CARD_") for k in res_pan.token_map)
+
+    # Homoglyph-obfuscated email (Cyrillic 'a' U+0430)
+    homoglyph_email = "\u0430dmin@ex\u0430mple.com"
+    res_mail = _run(
+        apply_dlp_inbound(
+            [{"role": "user", "content": f"Contact {homoglyph_email} now"}],
+            enabled=True,
+        )
+    )
+    assert homoglyph_email not in res_mail.messages[0]["content"]
+    assert any(k.startswith("<EMAIL_") for k in res_mail.token_map)
