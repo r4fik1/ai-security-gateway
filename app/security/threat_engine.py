@@ -327,6 +327,9 @@ def warmup_threat_l4() -> None:
     """Preload the L4 classifier (avoids cold start on the first request)."""
     if not THREAT_L4_ENABLED or _classify_hook is not None:
         return
+    if os.getenv("DRAWERRR_NO_NETWORK", "").strip().lower() in ("1", "true", "yes"):
+        logger.info("Skipping Threat L4 warm-up (DRAWERRR_NO_NETWORK=1)")
+        return
     try:
         _get_hf_pipeline(THREAT_L4_MODEL_ID)
     except Exception:

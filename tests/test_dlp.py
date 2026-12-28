@@ -288,3 +288,23 @@ def test_inbound_dlp_redacts_secrets_permanently_and_masks_us_ssn():
     assert result.secrets_redacted_count >= 2
     # Secrets are permanently redacted (never stored in reversible token_map).
     assert all("sk-ant-" not in v and "Sup3rSecret!" not in v for v in result.token_map.values())
+
+
+def test_masks_zero_width_and_url_encoded_pii_without_breaking_benign_urls():
+    obf_email = "al\u200bice@corp.example"
+    obf_ssn = "123-\u200b45-6789"
+    url_email = "alice%40corp.example"
+    prompt = f"Send to {obf_email}, {url_email}, SSN {obf_ssn}."
+    result = _run(apply_dlp_inbound([{"role": "user", "content": prompt}], enabled=True))
+    masked = result.messages[0]["content"]
+
+    assert obf_email not in masked
+    assert url_email not in masked
+    assert obf_ssn not in masked
+    assert "<EMAIL_1>" in masked
+    assert "<SSN_1>" in masked
+
+    # Normal percent-encoded URL without PII must be preserved unchanged.
+    benign = "Visit https://example.com/search?q=hello%20world for docs."
+    res_benign = _run(apply_dlp_inbound([{"role": "user", "content": benign}], enabled=True))
+    assert res_benign.messages[0]["content"] == benign

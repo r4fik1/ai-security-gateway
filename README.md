@@ -304,18 +304,18 @@ The gateway protects **text payloads** across the entire request lifecycle throu
 | **Injection-driven exfiltration** | `app/security/threat_engine.py` | Layered L1–L4 prompt-injection + multi-turn crescendo + social-engineering extraction heuristics block exfiltration attempts before the LLM is called. |
 
 - **In scope — PII masking (`app/security/dlp_engine.py`, reversible `<TYPE_n>` tokens):**
-  - Emails (including Cyrillic/Greek homoglyph obfuscation)
+  - Emails (including Cyrillic/Greek homoglyph, zero-width, and URL-encoded obfuscation)
   - International IBANs (ISO 13616 numeric and alphanumeric BBANs)
   - Phone numbers (international and local formatted numbers, excluding UUIDs, IPv4 quads, bare timestamps, and all-zero placeholders)
-  - Credit card PANs (Luhn-validated, 13–19 digits, including Unicode whitespace separators)
+  - Credit card PANs (Luhn-validated, 13–19 digits, including Unicode whitespace and zero-width separators)
   - National IDs: Spanish `DNI` (8 digits + valid check letter) and US `SSN` (`AAA-GG-SSSS`, excluding all-zero placeholders and UUIDs)
   - Person names (`PERSON` via bilingual EN/ES spaCy NER with non-NER pipeline components excluded for fast startup; optionally `ORG`, `LOC`, `DATE`, `MISC` via `DLP_NER_LABELS`)
 - **In scope — Secret & credential redaction (inbound + outbound, `[REDACTED_SECRET]`):**
   - API keys and provider tokens (`sk-*`, `sk-ant-*`, `sk_live_*`/`sk_test_*`, `rk_live_*`/`rk_test_*`, `ghp_*`/`gho_*`/`github_pat_*`, `AKIA*`/`ASIA*`, `AIza*`, `xox[baprs]-*`, `SG.*`, `npm_*`, `hf_*`, `pypi-*`, `whsec_*`)
   - PEM private key blocks/headers (`-----BEGIN ... PRIVATE KEY-----`) and database/broker URIs with embedded credentials (`postgres://user:pass@host`, `mysql://`, `mongodb+srv://`, `redis://`, `amqp://`)
   - HTTP `Authorization: Bearer` tokens and full JWTs (`eyJ...`)
-  - Credential assignments (`password`, `passwd`, `passphrase`, `api_key`/`apiKey`, `secret_key`, `access_key_id`, `auth_token`, `private_key`) in plain text, shell `export`, and JSON
-  - Base64-encoded and `+`-concatenated structured secrets
+  - Credential assignments (`password`, `passwd`, `passphrase`, `api_key`/`apiKey`, `secret_key`, `access_key_id`, `auth_token`, `access_token`, `refresh_token`, `session_token`, `client_secret`, `signing_secret`, `private_key`, `master_key`, `encryption_key`) in plain text, shell `export`, JSON, and escaped JSON
+  - Base64-encoded, hex-encoded, URL-encoded, zero-width-obfuscated, and `+`-concatenated structured secrets
   - Configurable outbound honeytokens (`GATEWAY_HONEYTOKENS`)
 - **Out of scope (not claimed):**
   - IPv4 / IPv6 addresses

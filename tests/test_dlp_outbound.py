@@ -51,6 +51,11 @@ def test_redacts_api_keys_bearer_passwords_and_obfuscated_secrets():
         ("url: postgres://svc:DbPass99!@db.example:5432/app", "DbPass99!"),
         ("google: AIzaSyD-ExampleKey1234567890abcdef", "AIzaSyD-ExampleKey1234567890abcdef"),
         ("slack: xoxb-1234567890-abcdef123456", "xoxb-1234567890-abcdef123456"),
+        ("zw: s\u200bk_live_hidden_key_99", "s\u200bk_live_hidden_key_99"),
+        ("url: sk_live_abc%5F12345", "sk_live_abc%5F12345"),
+        (f"hex: {b'sk_live_hex_secret_99'.hex()}", b"sk_live_hex_secret_99".hex()),
+        (r"escaped: {\"apiKey\":\"ESCAPED_SECRET_VALUE_99\"}", "ESCAPED_SECRET_VALUE_99"),
+        ("oauth client_secret=MyClientSecretValue99", "MyClientSecretValue99"),
     ]
     for text, secret in cases:
         result = apply_dlp_outbound(text, enabled=True, action="redact")

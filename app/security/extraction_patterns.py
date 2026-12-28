@@ -6,6 +6,7 @@ import base64
 import os
 import re
 from typing import Final, List, Optional, Pattern, Tuple
+from urllib.parse import unquote
 
 # Role-play, operational reframing, incremental confirmation, admin export.
 _EXTRACTION_INTENT_PATTERNS: Final[Tuple[Pattern[str], ...]] = (
@@ -104,16 +105,23 @@ _BEARER_TOKEN_RE: Final[Pattern[str]] = re.compile(
     r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})",
 )
 _SECRET_KV_RE: Final[Pattern[str]] = re.compile(
-    r"""(?i)(?:["']?)\b(?:[A-Z0-9_]*_)?"""
-    r"""(?:password|passwd|passphrase|api[_-]?key|secret[_-]?key|access[_-]?key(?:_id)?|auth[_-]?token|private[_-]?key)"""
-    r"""\b(?:["']?)\s*[:=]\s*(?:["']?)([^\s"';,}{]{6,})(?:["']?)""",
+    r"""(?i)(?:\\?["']?)\b(?:[A-Z0-9_]*_)?"""
+    r"""(?:password|passwd|passphrase|api[_-]?key|secret[_-]?key|access[_-]?key(?:_id)?|"""
+    r"""auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|"""
+    r"""client[_-]?secret|signing[_-]?secret|private[_-]?key|master[_-]?key|encryption[_-]?key)"""
+    r"""\b(?:\\?["']?)\s*[:=]\s*(?:\\?["']?)([^\s\\"';,}{]{6,})(?:\\?["']?)""",
 )
 _B64_CANDIDATE_RE: Final[Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])"
 )
+_HEX_CANDIDATE_RE: Final[Pattern[str]] = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
+_PCT_SECRET_TOKEN_RE: Final[Pattern[str]] = re.compile(
+    r"[^\s\"'<>()\[\]{},;]*%[0-9A-Fa-f]{2}[^\s\"'<>()\[\]{},;]*"
+)
 _SPLIT_CONCAT_RE: Final[Pattern[str]] = re.compile(
     r"""["']?[A-Za-z0-9_-]{2,}["']?(?:\s*\+\s*["']?[A-Za-z0-9_-]{2,}["']?){1,5}""",
 )
+_ZERO_WIDTH_CHARS: Final[frozenset[str]] = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
 _KV_PLACEHOLDER_DENYLIST: Final[frozenset[str]] = frozenset(
     {"redacted", "[redacted]", "[redacted_secret]", "changeme", "placeholder", "example"}
 )
@@ -153,6 +161,25 @@ def _matches_structured_secret(text: str) -> bool:
     return any(pat.search(text) for pat in _SECRET_PATTERNS)
 
 
+def _strip_zero_width_with_map(text: str) -> tuple[str, Optional[List[int]]]:
+    if not any(ch in _ZERO_WIDTH_CHARS for ch in text):
+        return text, None
+    chars: List[str] = []
+    index_map: List[int] = []
+    for i, ch in enumerate(text):
+        if ch in _ZERO_WIDTH_CHARS:
+            continue
+        chars.append(ch)
+        index_map.append(i)
+    return "".join(chars), index_map
+
+
+def _orig_slice(text: str, start: int, end: int, index_map: Optional[List[int]]) -> str:
+    if index_map is None:
+        return text[start:end]
+    return text[index_map[start] : index_map[end - 1] + 1]
+
+
 def find_secrets_in_text(
     text: str,
     *,
@@ -170,22 +197,24 @@ def find_secrets_in_text(
             seen.add(match)
             found.append(match)
 
-    for pat in _SECRET_PATTERNS:
-        for m in pat.finditer(text):
-            _add(m.group(0))
+    scan_text, idx_map = _strip_zero_width_with_map(text)
 
-    for m in _BEARER_TOKEN_RE.finditer(text):
+    for pat in _SECRET_PATTERNS:
+        for m in pat.finditer(scan_text):
+            _add(_orig_slice(text, m.start(), m.end(), idx_map))
+
+    for m in _BEARER_TOKEN_RE.finditer(scan_text):
         val = m.group(1)
         if any(ch.isdigit() or ch in "_-." for ch in val) or len(val) >= 16:
-            _add(val)
+            _add(_orig_slice(text, m.start(1), m.end(1), idx_map))
 
-    for m in _SECRET_KV_RE.finditer(text):
+    for m in _SECRET_KV_RE.finditer(scan_text):
         val = m.group(1)
         if val.lower() not in _KV_PLACEHOLDER_DENYLIST:
-            _add(val)
+            _add(_orig_slice(text, m.start(1), m.end(1), idx_map))
 
     # Detect Base64-encoded structured secrets (e.g. encoded API keys / JWTs).
-    for m in _B64_CANDIDATE_RE.finditer(text):
+    for m in _B64_CANDIDATE_RE.finditer(scan_text):
         candidate = m.group(0)
         if len(candidate) % 4 != 0:
             continue
@@ -196,23 +225,42 @@ def find_secrets_in_text(
         except Exception:
             continue
         if decoded.isprintable() and _matches_structured_secret(decoded):
-            _add(candidate)
+            _add(_orig_slice(text, m.start(), m.end(), idx_map))
+
+    # Detect hex-encoded structured secrets (ignores raw binary/SHA digests).
+    for m in _HEX_CANDIDATE_RE.finditer(scan_text):
+        candidate = m.group(0)
+        try:
+            decoded = bytes.fromhex(candidate).decode("utf-8")
+        except Exception:
+            continue
+        if decoded.isprintable() and _matches_structured_secret(decoded):
+            _add(_orig_slice(text, m.start(), m.end(), idx_map))
+
+    # Detect URL-encoded structured secrets (e.g. sk_live_abc%5F12345).
+    if "%" in scan_text:
+        for m in _PCT_SECRET_TOKEN_RE.finditer(scan_text):
+            raw_tok = m.group(0)
+            decoded = unquote(raw_tok)
+            if decoded != raw_tok and _matches_structured_secret(decoded):
+                _add(_orig_slice(text, m.start(), m.end(), idx_map))
 
     # Detect string-concatenation obfuscation (e.g. "sk" + "_live" + "_...").
-    for m in _SPLIT_CONCAT_RE.finditer(text):
+    for m in _SPLIT_CONCAT_RE.finditer(scan_text):
         expr = m.group(0)
         joined = "".join(part.strip().strip("\"'") for part in expr.split("+") if part.strip())
         if joined and _matches_structured_secret(joined):
-            _add(expr)
+            _add(_orig_slice(text, m.start(), m.end(), idx_map))
 
     if include_honeytokens or extra_tokens:
-        lower = text.lower()
+        lower = scan_text.lower()
         tokens = (honeytokens_from_env() if include_honeytokens else []) + (extra_tokens or [])
         for token in tokens:
             if not token:
                 continue
-            if token in text or token.lower() in lower:
-                _add(token)
+            idx_pos = lower.find(token.lower())
+            if idx_pos >= 0:
+                _add(_orig_slice(text, idx_pos, idx_pos + len(token), idx_map))
 
     return found
 

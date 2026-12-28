@@ -21,6 +21,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from urllib.parse import unquote
 
 from app.security.extraction_patterns import redact_secrets_in_text
 
@@ -57,6 +58,10 @@ _SPACY_EXCLUDE_COMPONENTS = [
     "morphologizer",
     "senter",
 ]
+
+# Zero-width / invisible characters commonly used to evade regex DLP.
+_ZERO_WIDTH_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
+_PCT_ENCODED_TOKEN_RE = re.compile(r"[^\s\"'<>()\[\]{},;]*%[0-9A-Fa-f]{2}[^\s\"'<>()\[\]{},;]*")
 
 # 1-to-1 Cyrillic/Greek confusable mapping for homoglyph-obfuscated PII (preserves indices).
 _CONFUSABLE_MAP = str.maketrans(
@@ -200,13 +205,34 @@ def _overlaps_any(start: int, end: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(not (end <= r_start or start >= r_end) for r_start, r_end in ranges)
 
 
+def _strip_zero_width_with_map(text: str) -> Tuple[str, Optional[List[int]]]:
+    """Strip invisible zero-width chars while preserving exact original char indices."""
+    if not any(ch in _ZERO_WIDTH_CHARS for ch in text):
+        return text, None
+    chars: List[str] = []
+    index_map: List[int] = []
+    for i, ch in enumerate(text):
+        if ch in _ZERO_WIDTH_CHARS:
+            continue
+        chars.append(ch)
+        index_map.append(i)
+    return "".join(chars), index_map
+
+
+def _map_span(start: int, end: int, index_map: Optional[List[int]]) -> Tuple[int, int]:
+    if index_map is None:
+        return start, end
+    return index_map[start], index_map[end - 1] + 1
+
+
 def _find_regex_spans(text: str) -> List[_Span]:
     spans: List[_Span] = []
-    uuid_ranges = [(m.start(), m.end()) for m in _UUID_RE.finditer(text)]
-    skeleton = text.translate(_CONFUSABLE_MAP)
+    scan_text, idx_map = _strip_zero_width_with_map(text)
+    uuid_ranges = [(m.start(), m.end()) for m in _UUID_RE.finditer(scan_text)]
+    skeleton = scan_text.translate(_CONFUSABLE_MAP)
 
-    # Credit card and DNI first (with validation) to prioritize over phone.
-    for match in _CREDIT_CARD_RE.finditer(text):
+    # Credit card, DNI, and US SSN first (with validation) to prioritize over phone.
+    for match in _CREDIT_CARD_RE.finditer(scan_text):
         if _overlaps_any(match.start(), match.end(), uuid_ranges):
             continue
         digits = re.sub(r"[\s-]", "", match.group(0))
@@ -216,34 +242,37 @@ def _find_regex_spans(text: str) -> List[_Span]:
             and len(set(digits)) > 1
             and _luhn_valid(digits)
         ):
-            spans.append(_Span(match.start(), match.end(), "CREDIT_CARD", match.group(0)))
-    for match in _DNI_RE.finditer(text):
+            o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+            spans.append(_Span(o_start, o_end, "CREDIT_CARD", text[o_start:o_end]))
+    for match in _DNI_RE.finditer(scan_text):
         if _overlaps_any(match.start(), match.end(), uuid_ranges):
             continue
         if _dni_valid(match.group(0)):
-            spans.append(_Span(match.start(), match.end(), "DNI", match.group(0)))
-    for match in _SSN_RE.finditer(text):
+            o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+            spans.append(_Span(o_start, o_end, "DNI", text[o_start:o_end]))
+    for match in _SSN_RE.finditer(scan_text):
         if _overlaps_any(match.start(), match.end(), uuid_ranges):
             continue
         digits = match.group(0).replace("-", "")
         if len(set(digits)) > 1:
-            spans.append(_Span(match.start(), match.end(), "SSN", match.group(0)))
+            o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+            spans.append(_Span(o_start, o_end, "SSN", text[o_start:o_end]))
 
     # Emails (run on confusable skeleton to catch homoglyph-obfuscated emails).
     for match in _EMAIL_RE.finditer(skeleton):
-        start, end = match.start(), match.end()
-        spans.append(_Span(start, end, "EMAIL", text[start:end]))
+        o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+        spans.append(_Span(o_start, o_end, "EMAIL", text[o_start:o_end]))
 
     # IBAN (supports alphanumeric BBANs like GB/FR/NL as well as numeric ES/DE).
     for match in _IBAN_RE.finditer(skeleton):
-        start, end = match.start(), match.end()
         compact = match.group(0).replace(" ", "")
         bban = compact[4:]
         if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in bban) >= 6:
-            spans.append(_Span(start, end, "IBAN", text[start:end]))
+            o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+            spans.append(_Span(o_start, o_end, "IBAN", text[o_start:o_end]))
 
     # Phone numbers (exclude UUIDs, IPv4 quads, bare timestamps, and all-zero placeholders).
-    for match in _PHONE_RE.finditer(text):
+    for match in _PHONE_RE.finditer(scan_text):
         if _overlaps_any(match.start(), match.end(), uuid_ranges):
             continue
         raw_val = match.group(0)
@@ -256,7 +285,27 @@ def _find_regex_spans(text: str) -> List[_Span]:
         digits = re.sub(r"\D", "", raw_val)
         if not (8 <= len(digits) <= 15) or len(set(digits)) <= 1:
             continue
-        spans.append(_Span(match.start(), match.end(), "PHONE", raw_val))
+        o_start, o_end = _map_span(match.start(), match.end(), idx_map)
+        spans.append(_Span(o_start, o_end, "PHONE", text[o_start:o_end]))
+
+    # URL-encoded PII (e.g. alice%40corp.example, 123%2D45%2D6789).
+    if "%" in text:
+        for match in _PCT_ENCODED_TOKEN_RE.finditer(text):
+            raw_tok = match.group(0)
+            decoded = unquote(raw_tok)
+            if decoded == raw_tok:
+                continue
+            dec_skel = decoded.translate(_CONFUSABLE_MAP)
+            if _EMAIL_RE.search(dec_skel):
+                spans.append(_Span(match.start(), match.end(), "EMAIL", raw_tok))
+            elif _SSN_RE.search(decoded) and len(set(re.sub(r"\D", "", decoded))) > 1:
+                spans.append(_Span(match.start(), match.end(), "SSN", raw_tok))
+            elif _IBAN_RE.search(dec_skel):
+                m_iban = _IBAN_RE.search(dec_skel)
+                assert m_iban is not None
+                compact = m_iban.group(0).replace(" ", "")
+                if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact[4:]) >= 6:
+                    spans.append(_Span(match.start(), match.end(), "IBAN", raw_tok))
     return spans
 
 
